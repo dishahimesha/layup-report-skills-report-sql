@@ -41,6 +41,7 @@
  */
 
 use App\Providers\AppServiceProvider;
+use App\Reports\ColumnDefinition;
 use App\Services\Reports\ReportRegistry;
 use App\Services\Reports\ReportRequestParser;
 use App\Services\Reports\ReportRunner;
@@ -269,7 +270,153 @@ $header = implode("\n", [
     '',
 ]);
 
-$fileSql = $header.$inlined.";\n";
+/**
+ * @brief Break one compiled statement into indented lines a person can read.
+ *
+ * @details Layout only. Each clause keyword starts a line; the select list and the
+ * ORDER BY and GROUP BY lists break at their commas; a subquery is indented under
+ * the parenthesis that opens it; ON and AND sit under their join or WHERE. Quoted
+ * text, backticked identifiers and comments are copied through untouched, and a
+ * `?` never reaches this point.
+ */
+$formatSql = function (string $sql): string {
+    $pattern = '~\s+|/\*.*?\*/|\'(?:[^\'\\\\]|\\\\.|\'\')*\'|"(?:[^"\\\\]|\\\\.)*"|`[^`]*`|[(),;]|[^\s(),;\'"`]+~s';
+    preg_match_all($pattern, $sql, $matches);
+    $tokens = array_values(array_filter(
+        array_map('trim', $matches[0]),
+        fn (string $token) => $token !== '' && $token !== ';'
+    ));
+
+    $lines = [];
+    $line = '';
+    $depth = 0;
+    $stack = [];
+    $clause = [0 => ''];
+
+    $startLine = function (int $level) use (&$lines, &$line): void {
+        if (trim($line) !== '') {
+            $lines[] = $line;
+        }
+
+        $line = str_repeat('  ', $level);
+    };
+
+    $put = function (string $text) use (&$line): void {
+        $last = substr(rtrim($line), -1);
+        $glue = trim($line) === '' || in_array($last, ['(', '.'], true) || in_array($text, [')', ','], true);
+        $line .= ($glue ? '' : ' ').$text;
+    };
+
+    $count = count($tokens);
+
+    for ($i = 0; $i < $count; $i++) {
+        $token = $tokens[$i];
+        $word = strtoupper($token);
+        $next = isset($tokens[$i + 1]) ? strtoupper($tokens[$i + 1]) : '';
+
+        if ($token === '(') {
+            // A function name touches its parenthesis (COUNT(*)); a keyword does not (JOIN (SELECT ...)).
+            $previous = $i > 0 ? strtoupper($tokens[$i - 1]) : '';
+            $keywordBefore = in_array($previous, ['JOIN', 'ON', 'AND', 'OR', 'WHERE', 'IN', 'EXISTS', 'FROM', 'SELECT', 'WHEN', 'THEN', 'ELSE'], true);
+            $line .= ($keywordBefore && trim($line) !== '' ? ' ' : '').'(';
+            $stack[] = $next === 'SELECT' ? 'sub' : 'call';
+            $depth++;
+            $clause[$depth] = '';
+
+            continue;
+        }
+
+        if ($token === ')') {
+            $kind = array_pop($stack);
+            $depth--;
+
+            if ($kind === 'sub') {
+                $startLine($depth);
+            }
+
+            $put(')');
+
+            continue;
+        }
+
+        if ($token === ',') {
+            $put(',');
+
+            if (in_array($clause[$depth] ?? '', ['SELECT', 'GROUP BY', 'ORDER BY'], true)) {
+                $startLine($depth + 1);
+            }
+
+            continue;
+        }
+
+        if (in_array($word, ['SELECT', 'FROM', 'WHERE', 'LIMIT'], true)) {
+            $startLine($depth);
+            $put($word);
+            $clause[$depth] = $word;
+
+            if ($word === 'SELECT') {
+                if (str_starts_with($tokens[$i + 1] ?? '', '/*')) {
+                    $put($tokens[++$i]);
+                }
+
+                $startLine($depth + 1);
+            }
+
+            continue;
+        }
+
+        if (in_array($word, ['GROUP', 'ORDER'], true) && $next === 'BY') {
+            $startLine($depth);
+            $put($word.' BY');
+            $clause[$depth] = $word.' BY';
+            $i++;
+
+            continue;
+        }
+
+        if ($word === 'LEFT' && $next === 'JOIN') {
+            $startLine($depth);
+            $put('LEFT JOIN');
+            $clause[$depth] = 'JOIN';
+            $i++;
+
+            continue;
+        }
+
+        if ($word === 'JOIN') {
+            $startLine($depth);
+            $put('JOIN');
+            $clause[$depth] = 'JOIN';
+
+            continue;
+        }
+
+        if ($word === 'ON') {
+            $startLine($depth + 1);
+            $put('ON');
+            $clause[$depth] = 'ON';
+
+            continue;
+        }
+
+        if (in_array($word, ['AND', 'OR'], true) && in_array($clause[$depth] ?? '', ['WHERE', 'ON'], true)) {
+            $startLine($depth + 1);
+            $put($word);
+
+            continue;
+        }
+
+        $put($token);
+    }
+
+    if (trim($line) !== '') {
+        $lines[] = $line;
+    }
+
+    return implode("\n", $lines);
+};
+
+$fileSql = $header.$formatSql($inlined).";\n";
 
 if ($outPath !== null) {
     file_put_contents($outPath, $fileSql);
@@ -309,30 +456,79 @@ if ($withCount) {
     echo "\n## Matching rows (all pages)\n- ".$runner->count($definition, $query)."\n";
 }
 
-echo "\n## Filterable columns (use these keys in filters)\n";
-echo "| Key | Label | Type | Operators | Values |\n|---|---|---|---|---|\n";
+// ---------------------------------------------------------------- filter choices
+
+/**
+ * @brief The value a filter on one column takes, in words a person can follow.
+ */
+$valueForm = function (ColumnDefinition $column): string {
+    if ($column->enumOptions !== null) {
+        $options = array_map(
+            fn ($value, $label) => "`$value` = $label",
+            array_keys($column->enumOptions),
+            array_values($column->enumOptions)
+        );
+
+        return 'the stored value: '.implode(', ', $options);
+    }
+
+    if ($column->type->value === 'lookup') {
+        return 'text from the dropdown (for `in`, a list of them)';
+    }
+
+    return match ($column->type->value) {
+        'string' => 'text',
+        'integer', 'decimal' => 'a number (`between`: `[from, to]`; `in`: a list)',
+        'date', 'datetime' => 'a date `YYYY-MM-DD` (`last_n_days`: a number of days)',
+        'boolean' => 'no value: use `is_true` or `is_false`',
+        'conditions' => 'a number, or `non_consolidated` for the sub-version view',
+        'group_summary', 'item_summary' => 'a number (the count)',
+        default => 'a value of the type shown',
+    };
+};
+
+/**
+ * @brief The section a column type is listed under.
+ */
+$sectionOf = function (string $type): string {
+    return match ($type) {
+        'string' => 'Text',
+        'integer', 'decimal' => 'Numbers',
+        'date', 'datetime' => 'Dates',
+        'boolean' => 'Yes / no',
+        'lookup', 'enum' => 'Choices from a list',
+        default => 'Other',
+    };
+};
+
+$sections = [];
 
 foreach ($definition->columns() as $column) {
-    if (! $column->filterable) {
+    if ($column->filterable) {
+        $sections[$sectionOf($column->type->value)][] = $column;
+    }
+}
+
+echo "\n## Filter choices\n";
+echo 'A filter is `{"column": "<key>", "operator": "<operator>", "value": <value>}`. ';
+echo "Pick one column key, one operator from its row, and a value in the form shown.\n";
+
+foreach (['Text', 'Numbers', 'Dates', 'Yes / no', 'Choices from a list', 'Other'] as $section) {
+    if (! isset($sections[$section])) {
         continue;
     }
 
-    $operators = implode(', ', array_map(fn ($operator) => $operator->value ?? (string) $operator, $column->availableOperators()));
+    echo "\n### $section\n\n| Column key | Label | Operators | Value |\n|---|---|---|---|\n";
 
-    $values = match (true) {
-        $column->enumOptions !== null => implode(', ', array_map(
-            fn ($value, $label) => "$value=$label",
-            array_keys($column->enumOptions),
-            array_values($column->enumOptions)
-        )),
-        $column->lookupFrom !== null => 'dropdown from the catalogue',
-        $column->lookupSource === 'distinct' => 'dropdown of distinct values',
-        $column->type->value === 'boolean' => 'true / false',
-        default => 'typed value',
-    };
+    foreach ($sections[$section] as $column) {
+        $operators = implode(', ', array_map(
+            fn ($operator) => '`'.(is_string($operator) ? $operator : $operator->value).'`',
+            $column->availableOperators()
+        ));
 
-    echo '| `'.$column->key.'` | '.str_replace('|', '\\|', $column->label).' | '.$column->type->value
-        .' | '.$operators.' | '.str_replace('|', '\\|', $values)." |\n";
+        echo '| `'.$column->key.'` | '.str_replace('|', '\\|', $column->label).' | '.$operators
+            .' | '.str_replace('|', '\\|', $valueForm($column))." |\n";
+    }
 }
 
 echo "\n## SQL\n";
