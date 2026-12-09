@@ -19,7 +19,7 @@ file in the checkout, start a server, or run `report:verify-api`.
 
 ## The flow, one step at a time
 
-### Step 1. Show the report's default SQL and the filter choices
+### Step 1. Show the report's SQL with every column, and the filter choices
 
 1. No argument: ask for the report key and nothing else.
 2. Run the script from the layup-reports root (Git Bash). Write the SQL into this session's scratchpad:
@@ -56,14 +56,17 @@ names the column.
 
    ```json
    {"filters": [{"column": "username", "operator": "contains", "value": "admin"}],
-    "visible_columns": ["username", "user_username", "users_userLevel"],
+    "columns": ["username", "user_username", "users_userLevel"],
     "sort_order": [{"column": "username", "direction": "asc"}]}
    ```
 
    - `filters` is a list. Each filter names a column key from the table, an operator the table lists
      for that column, and a value of the right kind (a list for `in`, two values for `between`,
      no value for `is_null`).
-   - Add `visible_columns` when the user asks for particular columns. Omit it for the default columns.
+   - By default the SQL selects **every column the report offers** (all selectable columns, in the
+     report's order), so the user sees the whole report. Add `columns` only when the user
+     names particular columns. To select the screen's default columns instead, pass
+     `--default-columns` to the script.
    - Use the operators and values exactly as the table gives them. An enum takes its stored value
      (`0`, `1`, `2`), not its label.
 2. Run the script with the body and an output file:

@@ -24,17 +24,20 @@
  *
  *   "C:/wamp64/bin/php/php8.4.15/php.exe" <skill dir>/scripts/report-sql.php
  *       <report-key> [--tenant=playground] [--body=<file.json>] [--out=<file.sql>]
- *       [--all-rows] [--no-count] [--root=<path to layup-reports>]
+ *       [--all-rows] [--no-count] [--default-columns] [--root=<path to layup-reports>]
  *
  * --body        a JSON request body (the same shape POST /{tenant}/v1/report/<key>/data takes):
  *               {"filters": [{"column": "...", "operator": "...", "value": ...}],
- *                "visible_columns": [...], "sort_order": [{"column": "...", "direction": "asc"}],
+ *                "columns": [...], "sort_order": [{"column": "...", "direction": "asc"}],
  *                "date_range": {"preset": "last_30_days"}}
  *               Omit it for the report's default SQL.
  * --out         where to write the SQL; default: print it to stdout.
  * --all-rows    drop the trailing LIMIT / OFFSET, so the SQL returns every matching row.
  *               Default keeps the first page (page_size, normally 50), as the screen does.
  * --no-count    skip the COUNT of matching rows.
+ * --default-columns  select the screen's default columns instead of every selectable
+ *               column. By default the SQL selects every column the report offers, unless
+ *               the body names its own columns.
  */
 
 use App\Providers\AppServiceProvider;
@@ -90,6 +93,7 @@ $bodyPath = null;
 $outPath = null;
 $allRows = false;
 $withCount = true;
+$defaultColumns = false;
 
 foreach (array_slice($argv, 1) as $argument) {
     if (str_starts_with($argument, '--tenant=')) {
@@ -102,6 +106,8 @@ foreach (array_slice($argv, 1) as $argument) {
         $allRows = true;
     } elseif ($argument === '--no-count') {
         $withCount = false;
+    } elseif ($argument === '--default-columns') {
+        $defaultColumns = true;
     } elseif (! str_starts_with($argument, '--')) {
         $reportKey = $argument;
     }
@@ -149,6 +155,17 @@ TenantConnection::activate($tenant);
 
 $registry = app(ReportRegistry::class);
 $definition = $registry->get($reportKey);
+$requestBody = $body;
+
+// Every selectable column of the report, unless the body names its own columns
+// or --default-columns asks for the screen's default set.
+$columnsNote = 'the default screen columns and the request filters';
+
+if (! $defaultColumns && ! array_key_exists('columns', $body)) {
+    $body['columns'] = array_keys($definition->selectableColumns());
+    $columnsNote = 'every selectable column of the report';
+}
+
 $parser = app(ReportRequestParser::class);
 $compiler = app(ReportSqlCompiler::class);
 $runner = app(ReportRunner::class);
@@ -245,7 +262,8 @@ $inlined = $inline($sql, $bindings);
 $header = implode("\n", [
     '-- /report-sql output, generated '.date('Y-m-d H:i:s'),
     '-- report: '.$reportKey.'   tenant: '.$tenant,
-    '-- request: '.json_encode($body, JSON_UNESCAPED_SLASHES),
+    '-- request: '.json_encode($requestBody, JSON_UNESCAPED_SLASHES),
+    '-- columns: '.$columnsNote,
     '-- root caller, no saved layout, no row scope: a scoped caller sees a subset',
     '-- '.($allRows ? 'every matching row (LIMIT removed)' : 'first page only (LIMIT/OFFSET as the screen sends it)'),
     '',
